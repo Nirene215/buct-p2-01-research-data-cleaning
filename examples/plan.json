@@ -1,0 +1,36 @@
+{
+  "case_id": "example-aggregates",
+  "basis": "dictionary.md#D1 行与键，#D2 指标，#D3 裁决与交付",
+  "evidence": ["dictionary.md"],
+  "sources": [
+    {
+      "id": "fragment",
+      "file": "fragment.csv",
+      "row_id": "rid",
+      "keys": {"arm": "arm", "batch": "batch"},
+      "measurements": [
+        {"metric_column": "stat", "value": "reading", "unit_column": "unit"}
+      ]
+    }
+  ],
+  "key_rules": {"arm": {"steps": ["strip", "casefold"]}},
+  "metric_rule": {"steps": ["strip", "casefold"]},
+  "metrics": {
+    "rate": {
+      "source": "dictionary.md#D2 rate",
+      "rule": {
+        "missing": {"ND": "not_detected"},
+        "target": "%", "units": {"fraction": "100"},
+        "hard": {"min": "0", "max": "100"}, "soft": {"min": "0", "max": "75"}
+      }
+    },
+    "mass": {
+      "source": "dictionary.md#D2 mass",
+      "rule": {
+        "numeric_missing": {"-999": "unrecorded"},
+        "target": "g", "units": {"mg": "0.001"}, "hard": {"min": "0"}
+      }
+    }
+  },
+  "dedup": {"equivalent": "first", "conflict": "review", "source": "dictionary.md#D3"}
+}

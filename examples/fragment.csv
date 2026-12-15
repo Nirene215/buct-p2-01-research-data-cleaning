@@ -1,0 +1,13 @@
+rid,arm,batch,stat,reading,unit
+r01," A01 ",01,rate,0.125,fraction
+r02,a01,01,Rate,12.50,%
+r03,A01,02,rate,0,%
+r04,B02,01,rate,ND,%
+r05,C03,01,rate,102,%
+r06,D04,01,rate,80,%
+r07,E05,01,mass,３．５０E２,mg
+r08,F06,01,mass,-999,g
+r09,G07,01,mass,2,kg
+r10,H08,01,mass,1.20,g
+r11,H08,01,mass,1.21,g
+r12,,01,mass,0,g
