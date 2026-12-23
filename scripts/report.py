@@ -3,7 +3,9 @@ import csv
 import json
 from collections import Counter, defaultdict
 
-from records import compact, require
+from records import compact
+from alignment import MAP, NEAR, candidates, pivot, transformations
+from diagnostics import process
 
 
 def save_json(path, value):
@@ -34,7 +36,8 @@ def counts(cells):
     n = len(cells)
     states = Counter(c["state"] for c in cells)
     flags = Counter(f for c in cells for f in set(c["flags"] + c["key_issues"]))
-    return dict(n=n, **{k: states[k] for k in ("ok", "missing", "invalid", "review")},
+    abnormal = sum(bool(set(c["flags"]) & {"hard_range", "soft_range", "qc_flag"}) for c in cells)
+    return dict(n=n, abnormal=abnormal, capped=flags["qc_cap"], qc_excluded=flags["qc_exclusion"], **{k: states[k] for k in ("ok", "missing", "invalid", "review")},
                 missing_rate=round(states["missing"]/n, 8) if n else None,
                 nulls=sum(c["value"] is None for c in cells),
                 needs_review=sum(c["needs_review"] for c in cells),
@@ -61,6 +64,8 @@ def summarize(plan, profiles, cells, groups):
             rows.append(dict(source=source, column=column, metric=metric, scope=scope, **stats))
     alerts = []
     for name, info in profiles.items():
+        if info.get("issue"):
+            alerts.append([name, info["issue"], info.get("detail") or info.get("missing_columns") or info.get("warnings", [])])
         if not info["rows"]:
             alerts.append([name, "no_data_rows"])
         if info["unmapped_columns"]:
@@ -70,7 +75,7 @@ def summarize(plan, profiles, cells, groups):
                 alerts.append([name, "all_blank", col])
         for col, n in info["suspect_text_counts"].items():
             if n:
-                alerts.append([name, "replacement_character", col, n])
+                alerts.append([name, "suspect_encoding", col, n])
         if info.get("repeated_row_ids") or info.get("blank_row_ids"):
             alerts.append([name, "check_row_id"])
     for name, subset in metrics.items():
@@ -85,25 +90,32 @@ def summarize(plan, profiles, cells, groups):
                    duplicate_groups=dict(Counter(g["relation"] for g in groups)),
                    group_count=len(groups), unresolved_groups=sum(g["review"] for g in groups),
                    alerts=alerts)
+    a, b = total["input"], total["retained"]
+    summary["balance"] = dict(source_rows=summary["source_rows"],
+        skipped_rows=sum(x["rows"] for x in profiles.values() if not x["value_columns"]),
+        input_cells=a["n"], retained=b["n"], merged=a["excluded"]-a["qc_excluded"],
+        excluded_qc=a["qc_excluded"], added=0)
     return summary, rows
 
 
 def markdown(summary):
     a, b = summary["cells"]["input"], summary["cells"]["retained"]
-    text = ["# 清洗核对表", "",
+    text = ["# 清洗核对表", "", f"状态 {summary['status']}。"
+            f"重复合并 {summary['balance']['merged']} 个，质控排除 {a['qc_excluded']} 个，"
+            f"近似候选 {summary['fuzzy']['candidates']} 对。", "",
             f"输入 {summary['source_rows']} 行，展开为 {a['n']} 个指标单元。"
             f"排除 {a['excluded']} 个，保留 {b['n']} 个，其中 {b['usable']} 个通过规则且无待审决策。",
             f"发现 {summary['group_count']} 个重复组，涉及 {a['group_members']} 个单元，"
             f"{summary['unresolved_groups']} 组仍需裁决。", "",
             "## 保留单元的指标质量", "",
-            "|指标|单元|缺失|缺失率|无效|值待审|硬限外|软限外|单位换算|可用|",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+            "|指标|单元|缺失|缺失率|无效|值待审|硬限外|软限外|异常并集|盖帽|单位换算|可用|",
+            "|---|" + "---:|" * 11]
     for metric, stats in summary["metrics"].items():
         t = stats["retained"]
         label = metric.replace("|", "\\|").replace("\n", " ").replace("\r", " ") or "（空名称）"
         rate = "—" if not t["n"] else f"{t['missing']/t['n']:.2%}"
         values = [label, t["n"], t["missing"], rate, t["invalid"], t["review"],
-                  t["hard_range"], t["soft_range"], t["conversions"], t["usable"]]
+                  t["hard_range"], t["soft_range"], t["abnormal"], t["capped"], t["conversions"], t["usable"]]
         text.append("|" + "|".join(map(str, values)) + "|")
     text += ["", "缺失率以该指标该范围全部单元为分母。缺失、无效、值待审和通过互斥。"
              "限外与换算可重叠，重复按键和指标分组。空值不等于零。"
@@ -120,7 +132,13 @@ def markdown(summary):
 
 MAIN = "uid source record line_start line_end row_id column metric value unit state decision usable needs_review group flags key_issues".split()
 GROUPS = "group metric key relation members policy keeper reason review rule_source".split()
-PRODUCTS = ("ledger.jsonl", "groups.csv", "clean.csv", "fields.csv", "quality.json", "quality.md")
+PRODUCTS = ("ledger.jsonl", "groups.csv", "clean.csv", "fields.csv", "quality.json", "quality.md",
+            "near_duplicates.csv", "conversions.csv", "rules.json", "database_fields.json",
+            "analysis_readiness.json", "assumption_checks.json", "chart_choices.json")
+
+
+def products(plan):
+    return PRODUCTS + (("wide.csv", "wide_issues.csv") if plan.get("wide") else ())
 
 
 def project(c):
@@ -130,8 +148,25 @@ def project(c):
 
 
 def write_products(folder, plan, profiles, cells, groups):
+    for name, data in process(plan, cells).items():
+        save_json(folder / name, data)
     for c in cells:
         annotate(c)
+    scope = plan.get("scope", "aggregate")
+    rules = {k: plan.get(k, {}) for k in ("case_id", "basis", "key_rules", "metric_rule", "metrics", "fuzzy")}
+    rules.update(scope=scope, sources=plan["sources"],
+                 dedup={"equivalent": "review", "conflict": "review", **plan.get("dedup", {})},
+                 defaults=dict(blank="missing", missing="retain_null", invalid="retain_null",
+                               hard="null_and_flag", soft="retain_and_review", unknown_unit="null_and_review",
+                               incomplete_key="no_merge", imputation=False))
+    save_json(folder / "rules.json", rules)
+    databases = {sid: info["database"] for sid, info in profiles.items() if info.get("database")}
+    save_json(folder / "database_fields.json", dict(case_id=plan["case_id"], sources=databases,
+              status="reported" if databases else "no_readable_database",
+              lineage="ledger.jsonl: source + locator + column, map source to manifest.inputs"))
+    fuzzy = {}
+    save_csv(folder / "near_duplicates.csv", NEAR, candidates(plan, cells, fuzzy))
+    save_csv(folder / "conversions.csv", MAP, transformations(cells))
     with (folder / "ledger.jsonl").open("w", encoding="utf-8", newline="\n") as f:
         for c in cells:
             f.write(compact(c) + "\n")
@@ -139,81 +174,25 @@ def write_products(folder, plan, profiles, cells, groups):
     keys = ["key." + k for k in plan["sources"][0]["keys"]]
     save_csv(folder / "clean.csv", MAIN + keys, (project(c) for c in cells if c["decision"] != "exclude"))
     summary, rows = summarize(plan, profiles, cells, groups)
+    summary["fuzzy"] = fuzzy
+    if fuzzy["truncated"]:
+        summary["alerts"].append(["fuzzy", "incomplete_scan"])
+    if plan.get("wide"):
+        summary["wide"] = pivot(plan, cells, save_csv, folder)
+        if summary["wide"]["affected_cells"]:
+            summary["alerts"].append(["wide", "ambiguous_cells", summary["wide"]["affected_cells"]])
+    pending = (any(x.get("status") == "partial" or x.get("repeated_row_ids") or x.get("blank_row_ids")
+                   for x in profiles.values()) or
+               any(a[1] == "all_null_metric" for a in summary["alerts"]) or
+               summary["cells"]["retained"]["needs_review"] or fuzzy["truncated"] or
+               summary.get("wide", {}).get("affected_cells") or not cells)
+    summary["status"] = "partial" if pending else "complete"
     save_csv(folder / "fields.csv", ["source", "column", "metric", "scope"] + list(counts([])), rows)
     save_json(folder / "quality.json", summary)
     (folder / "quality.md").write_bytes(markdown(summary).encode())
-    return reconcile(folder)
+    return summary["status"]
 
 
 def reconcile(folder):
-    def read_csv(name):
-        with (folder / name).open(encoding="utf-8", newline="") as f:
-            return list(csv.DictReader(f, strict=True))
-
-    q = json.loads((folder / "quality.json").read_bytes())
-    with (folder / "ledger.jsonl").open(encoding="utf-8") as stream:
-        ledger = [json.loads(line) for line in stream]
-    seen = {c["uid"]: c for c in ledger}
-    expected = sum(s["rows"] * len(s["value_columns"]) for s in q["sources"].values())
-    require(len(seen) == len(ledger) == expected, "ledger coverage mismatch")
-    groups = read_csv("groups.csv")
-    members = set()
-    for g in groups:
-        uids = json.loads(g["members"])
-        require(len(uids) > 1 and not members.intersection(uids) and len(set(uids)) == len(uids),
-                "overlapping or singleton groups")
-        members.update(uids)
-        chosen = g["keeper"]
-        require(not chosen or chosen in uids, "unknown keeper")
-        for uid in uids:
-            c = seen[uid]
-            require(c["group"] == g["group"] and c["keeper"] == chosen and
-                    (c["decision"] == "exclude") == bool(chosen and chosen != uid), "group mismatch")
-    require(len(groups) == q["group_count"] and members == {c["uid"] for c in ledger if c["group"]},
-            "group coverage mismatch")
-    require(len({g["group"] for g in groups}) == len(groups), "duplicate group ID")
-    require(not any(c["decision"] == "exclude" and c["uid"] not in members for c in ledger),
-            "excluded cell outside a group")
-    clean = read_csv("clean.csv")
-    kept = [c for c in ledger if c["decision"] != "exclude"]
-    require(len(kept) == len(clean), "retained count mismatch")
-    for row, c in zip(clean, kept):
-        for k, v in project(c).items():
-            val = compact(v) if isinstance(v, list) else "" if v is None else str(v)
-            require(row[k] == val, f"clean mismatch {c['uid']}.{k}")
-        require(c["state"] not in ("missing", "invalid") or c["value"] is None, "unexpected imputation")
-    field_rows = read_csv("fields.csv")
-    field_counts = Counter()
-    for c in ledger:
-        for scope in ("input", "retained"):
-            if scope == "retained" and c["decision"] == "exclude":
-                continue
-            k = (c["source"], c["column"], c["metric"], scope)
-            field_counts[k, "n"] += 1
-            field_counts[k, c["state"]] += 1
-            field_counts[k, "usable"] += int(c["usable"])
-            field_counts[k, "conversions"] += int("unit_conversion" in c["flags"])
-    expected_fields = {(c["source"], c["column"], c["metric"], scope)
-                       for c in ledger for scope in ("input", "retained")}
-    for row in field_rows:
-        key = (row["source"], row["column"], row["metric"], row["scope"])
-        require(key in expected_fields, f"unexpected field: {key}")
-        expected_fields.remove(key)
-        for stat in ("n", "ok", "missing", "invalid", "review", "usable", "conversions"):
-            require(int(row[stat]) == field_counts[key, stat], f"field mismatch: {key}, {stat}")
-        rate = row["missing_rate"]
-        n = int(row["n"])
-        require((not n and not rate) or (n and float(rate) == round(int(row["missing"]) / n, 8)),
-                f"missing rate mismatch: {key}")
-    require(not expected_fields, "field report incomplete")
-    for scope, source in (("input", ledger), ("retained", clean)):
-        a = q["cells"][scope]
-        require(a["n"] == len(source) == sum(a[k] for k in ("ok", "missing", "invalid", "review")),
-                "state total mismatch")
-        require(a["n"] == sum(m[scope]["n"] for m in q["metrics"].values()), "metric total mismatch")
-        for state in ("ok", "missing", "invalid", "review"):
-            require(a[state] == sum(c["state"] == state for c in source), "state mismatch")
-        require(a["conversions"] == sum("unit_conversion" in (json.loads(c["flags"]) if scope == "retained"
-                    else c["flags"]) for c in source), "unit count mismatch")
-    return dict(source_rows=q["source_rows"], input_cells=len(seen), excluded=len(seen)-len(clean),
-                retained=len(clean), groups=len(groups), alerts=len(q["alerts"]))
+    from reconcile import check_tables
+    return check_tables(folder)

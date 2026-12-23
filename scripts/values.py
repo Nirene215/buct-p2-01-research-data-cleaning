@@ -89,7 +89,7 @@ def validate_rule(rule):
     numeric = kind in ("number", "integer")
     temporal = kind in ("date", "datetime")
     _check(numeric or temporal or kind == "text", "bad kind")
-    extra = set(rule) - _FIELDS - (_NUMERIC if numeric else {"format"} if temporal else set())
+    extra = set(rule) - _FIELDS - (_NUMERIC if numeric else {"format", "to_utc"} if temporal else set())
     _check(not extra, f"unknown options {sorted(extra)}")
     for name in ("aliases", "unit_aliases", "missing", "numeric_missing"):
         obj = rule.get(name, {})
@@ -107,6 +107,9 @@ def validate_rule(rule):
         fmt = rule.get("format")
         _check(_label(fmt), "provide an explicit format")
         parts = re.findall(r"%(.)", fmt)
+        if "to_utc" in rule:
+            _check(type(rule["to_utc"]) is bool and kind == "datetime" and "z" in parts,
+                   "to_utc requires datetime, a boolean, and an explicit %z offset")
         allowed = "Ymd" if kind == "date" else "YmdHMSfz"
         required = "Ymd" if kind == "date" else "YmdHM"
         _check(set(required) <= set(parts) <= set(allowed) and len(parts) == len(set(parts))
@@ -222,7 +225,11 @@ def evaluate(raw, unit, rule):
             return finish("ok", text)
         try:
             dt = _temporal(text, rule["format"])
-        except ValueError:
+            if rule.get("to_utc"):
+                details["original_timestamp"] = dt.isoformat()
+                dt = dt.astimezone(timezone.utc)
+                flags.append("timezone_to_utc")
+        except (ValueError, OverflowError):
             return finish("invalid", flag="invalid_date")
         iso = (dt.date() if kind == "date" else dt).isoformat()
         if iso != text and "value_normalized" not in flags:

@@ -37,6 +37,8 @@
 
 ## 如何读台账
 
+若要求跨时区对齐，在 datetime 规则内明确配置 `"to_utc":true`，输入格式必须带 %z。转换后记录 timezone_to_utc 及 details.original_timestamp，注意跨日。未给偏移的当地时间不得猜时区。conversions.csv 的 decimal_exponent 是 Decimal 解析后的十进制指数，结合 raw_value 的尾零、科学计数法和原字面回看精度。原值为存储数值的工作簿还须核对显示格式。
+
 |标记|处理|
 |---|---|
 |`value_normalized`、`unit_normalized`、`unit_defaulted`|值格式、单位写法、明确的默认单位，均可回看原文|

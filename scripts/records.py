@@ -1,10 +1,10 @@
 """One source cell -> one decision. Keys are tuples, never delimiter-joined strings."""
-import csv
 import json
 import unicodedata
 from collections import Counter, defaultdict
 from decimal import Decimal
-from pathlib import Path
+from ingest import read_table
+from diagnostics import validate_diagnostics
 
 from values import evaluate, validate_rule
 
@@ -28,44 +28,12 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def read_table(path, src, limit=None):
-    """Strict decoding. A physical blank line is separate from a row of empty fields."""
-    sep = src.get("delimiter", "\t" if Path(path).suffix.lower() == ".tsv" else ",")
-    encoding = src.get("encoding", "utf-8-sig")
-    require(isinstance(sep, str) and len(sep) == 1 and sep not in '\r\n"\0', "bad delimiter")
-    with open(path, encoding=encoding, errors="strict", newline="") as stream:
-        reader = csv.reader(stream, delimiter=sep, strict=True)
-        header = next(reader, [])
-        require(header and all(x.strip() for x in header), f"{path}: empty input/header")
-        require(len(set(header)) == len(header), f"{path}: repeated header")
-        require(not any("\0" in x or "\ufffd" in x for x in header), f"{path}: damaged header")
-        info = dict(encoding=encoding, delimiter=sep, columns=header, blank_lines=[],
-                    blank_counts=dict.fromkeys(header, 0), suspect_text_counts=dict.fromkeys(header, 0))
-        rows = []
-        while limit is None or len(rows) < limit:
-            start = reader.line_num + 1
-            row = next(reader, None)
-            if row is None:
-                break
-            if not row:
-                info["blank_lines"].append(start)
-                continue
-            require(len(row) == len(header), f"{path}:{start}: {len(row)} cells vs {len(header)} headers")
-            rec = dict(zip(header, row))
-            for col, val in rec.items():
-                require("\0" not in val, f"{path}:{start}: NUL in {col}, check encoding")
-                info["blank_counts"][col] += int(not val.strip())
-                info["suspect_text_counts"][col] += int("\ufffd" in val)
-            rows.append((start, reader.line_num, rec))
-        info["rows"] = len(rows)
-        return info, rows
-
-
 def check_normalizer(spec, context):
-    fields(spec, "steps aliases missing allowed", context)
+    fields(spec, "steps aliases missing allowed remove", context)
     steps = spec.get("steps", [])
     require(isinstance(steps, list) and all(s in ("strip", "NFC", "NFKC", "casefold", "spaces", "upper", "lower")
                                             for s in steps), f"{context}: bad steps")
+    require(isinstance(spec.get("remove", ""), str), f"{context}: remove must be literal characters")
     aliases = spec.get("aliases", {})
     require(isinstance(aliases, dict) and all(label(k) and label(v) for k, v in aliases.items()),
             f"{context}: aliases")
@@ -92,6 +60,8 @@ def normalize(raw, spec):
             val = unicodedata.normalize(step, val)
     if not val.strip() or val in spec.get("missing", []):
         return val, "missing"
+    if spec.get("remove"):
+        val = val.translate(str.maketrans("", "", spec["remove"]))
     val = spec.get("aliases", {}).get(val, val)
     error = None
     if not val.strip() or val in spec.get("missing", []):
@@ -102,7 +72,10 @@ def normalize(raw, spec):
 
 
 def validate(plan):
-    fields(plan, "case_id basis evidence sources metrics key_rules metric_rule dedup", "plan")
+    fields(plan, "case_id basis evidence sources metrics key_rules metric_rule dedup fuzzy scope wide", "plan")
+    scope = plan.get("scope", "aggregate")
+    require(scope in ("observations", "aggregate"), "unknown scope")
+    require(type(plan.get("wide", False)) is bool, "wide expects a boolean")
     require(label(plan.get("case_id")) or type(plan.get("case_id")) is int, "missing case_id")
     require(label(plan.get("basis")), "basis must locate the workorder and key definition")
     files = plan.get("evidence", [])
@@ -110,10 +83,12 @@ def validate(plan):
     metrics = plan.get("metrics")
     require(isinstance(metrics, dict) and metrics, "metrics missing")
     for name, cfg in metrics.items():
-        fields(cfg, "source rule", name)
+        fields(cfg, "source rule diagnostics", name)
         require(label(name) and label(cfg.get("source")), f"{name}: provide rule source")
         require(isinstance(cfg.get("rule"), dict), f"{name}: expected rule object")
         validate_rule(cfg["rule"])
+        if "diagnostics" in cfg:
+            validate_diagnostics(cfg["diagnostics"], scope)
     specs = plan.get("key_rules", {})
     require(isinstance(specs, dict), "key_rules must be object")
     for field, spec in specs.items():
@@ -135,7 +110,7 @@ def validate(plan):
     ids = set()
     dimensions = None
     for src in sources:
-        fields(src, "id file encoding delimiter keys row_id priority measurements", "source")
+        fields(src, "id file format encoding delimiter sheet table units null_semantics keys row_id priority measurements", "source")
         sid = src.get("id")
         require(label(sid) and sid not in ids and label(src.get("file")), "missing/duplicate source id or file")
         for opt in ("encoding", "priority", "row_id"):
@@ -147,7 +122,15 @@ def validate(plan):
         if dimensions is None:
             dimensions = set(keys)
         require(dimensions == set(keys) and set(specs) <= dimensions, "inconsistent key dimensions")
-        require(keys or not d, "dedup needs key dimensions")
+        require(keys or not (d or plan.get("wide")), "dedup and wide export need key dimensions")
+        if "fuzzy" in plan:
+            f = plan["fuzzy"]
+            fields(f, "field threshold source max_pairs", "fuzzy")
+            require(f.get("field") in keys and label(f.get("source")), "fuzzy requires a key and source")
+            require(0 < Decimal(str(f["threshold"])) <= 1, "threshold must be in (0,1]")
+            f["threshold"] = str(f["threshold"])
+            require(type(f.get("max_pairs", 200000)) is int and f.get("max_pairs", 200000) > 0,
+                    "max_pairs must be a positive integer")
         if "priority" in (eq, conflict):
             require(label(src.get("priority")), f"{sid}: priority column needed")
         measures = src.get("measurements")
@@ -168,12 +151,30 @@ def collect(plan, base):
     cells, profiles = [], {}
     for s, src in enumerate(plan["sources"], 1):
         sid = src["id"]
-        info, rows = read_table(base / src["file"], src)
         cols = list(src["keys"].values()) + [src[k] for k in ("row_id", "priority") if k in src]
         for m in src["measurements"]:
             cols.extend(m[k] for k in ("value", "metric_column", "unit_column") if k in m)
+        profile = dict(rows=0, columns=[], blank_lines=[], blank_counts={}, suspect_text_counts={},
+                       value_columns=[], unmapped_columns=[], status="partial")
+        try:
+            info, rows = read_table(base / src["file"], src)
+        except Exception as exc:
+            # No guessing a malformed schema. Keep good sources and make skipped coverage explicit.
+            why = "missing_material" if isinstance(exc, FileNotFoundError) else "read_error"
+            detail = str(exc).replace(str(base / src["file"]), src["file"])
+            profiles[sid] = dict(profile, issue=why, detail=f"{type(exc).__name__}: {detail}")
+            continue
         absent = set(cols) - set(info["columns"])
-        require(not absent, f"{sid}: missing columns {sorted(absent)}")
+        if absent:
+            profiles[sid] = dict(info, issue="missing_columns", missing_columns=sorted(absent),
+                                 status="partial", value_columns=[], unmapped_columns=info["columns"])
+            continue
+        if not rows:
+            info.update(status="partial", issue="empty_table")
+        else:
+            info.setdefault("status", "complete")
+        if info.get("warnings") and rows:
+            info.update(status="partial", issue="inspect_source_warnings")
         info["value_columns"] = [m["value"] for m in src["measurements"]]
         info["unmapped_columns"] = [col for col in info["columns"] if col not in cols]
         if "row_id" in src:
@@ -183,9 +184,13 @@ def collect(plan, base):
         profiles[sid] = info
         for i, (start, end, row) in enumerate(rows, 1):
             key, raw_key, issues = {}, {}, []
+            locator = getattr(row, "locator", {})
+            suspect = set(locator.get("formula_fields", [])) | set(locator.get("error_fields", []))
             for k, col in src["keys"].items():
                 raw_key[k] = row[col]
                 key[k], err = normalize(row[col], plan.get("key_rules", {}).get(k, {}))
+                if col in suspect:
+                    issues.append(f"key_formula_or_error:{k}")
                 if err:
                     issues.append(f"key_{err}:{k}")
             for j, m in enumerate(src["measurements"], 1):
@@ -210,7 +215,13 @@ def collect(plan, base):
                             raw_value=raw, raw_unit=unit, rule_source=ref, priority=row.get(src.get("priority"), ""),
                             group="", relation="", keeper="", decision="keep", reason="unique",
                             **result)
-                if not key:
+                if info.get("format") in ("xlsx", "sqlite", "json", "jsonl") or src.get("sheet") or src.get("table"):
+                    cell.update(locator=locator, null_fields=getattr(row, "null_fields", []),
+                                absent_fields=getattr(row, "absent_fields", []))
+                if suspect.intersection(m.get(k) for k in ("value", "metric_column", "unit_column")):
+                    cell["flags"].append("formula_or_error")
+                    cell.update(value=None, state="review", decision="review", reason="formula_or_error")
+                if not key and cell["decision"] == "keep":
                     cell["reason"] = "no_grouping"
                 if issues or not cfg:
                     cell.update(decision="review", reason="incomplete_key_or_metric")
