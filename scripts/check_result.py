@@ -150,42 +150,12 @@ def check(value, spec, loc, errors, review):
                 check(child, spec["additionalProperties"], f"{loc}.{k}", errors, review)
 
 
-def link_audit(args, result, cid, errors, review):
-    """Re-run local snapshots. Compare named checkpoints only when supplied in the result."""
-    from pipeline import verify
-    import csv
-    csv.field_size_limit(16 * 1024 * 1024)
-    root = args.audit.resolve()
-    checks = verify(root, args.scratch)
-    audit_id = load(root / "manifest.json")["case_id"]
-    if type(audit_id) != type(cid) or audit_id != cid:
-        errors.append("audit case_id mismatch")
-    for field in ("analysis_readiness", "assumption_checks", "chart_choices", "database_fields",
-                  "quality", "rules"):
-        if field not in result:
-            continue
-        ref, doc = result[field], root / (field + ".json")
-        if isinstance(ref, str) and ref.endswith(".json"):
-            linked = (Path(args.result).resolve().parent / ref).resolve()
-            if linked != doc.resolve():
-                errors.append(f"{field}: link differs from audit file")
-        elif isinstance(ref, dict) and "case_id" in ref:
-            if not equal(ref, load(doc)):
-                errors.append(f"{field}: inline document differs from audit file")
-        else:
-            review.add(f"{field}: compare custom projection with audit source")
-    return checks
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("case")
     p.add_argument("result")
     p.add_argument("--require", nargs="+", action="extend", default=[])
-    p.add_argument("--audit", type=Path, help="also verify an actual v2 evidence directory")
-    p.add_argument("--scratch", type=Path, help="existing work directory for replay")
     args = p.parse_args()
-    audit = None
     errors, review, names = [], set(), {"case_id", *args.require}
     try:
         case, result = load(args.case), load(args.result)
@@ -209,14 +179,10 @@ def main():
                 for key in sorted(result.keys() - contract["properties"].keys() - {"case_id"}):
                     errors.append(f"{key}: unexpected")
             contract = next((contract[k] for k in WRAPPERS if isinstance(contract.get(k), dict)), None)
-        if args.audit:
-            audit = link_audit(args, result, cid, errors, review)
-    except Exception as exc:
+    except (ValueError, RecursionError, DecimalException) as exc:
         errors.append(str(exc))
     summary = dict(checked_fields=sorted(names), errors=errors[:50], manual_review=sorted(review)[:50],
                    error_count=len(errors), review_count=len(review))
-    if args.audit:
-        summary["audit"] = audit
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 1 if errors else 2 if review else 0
 

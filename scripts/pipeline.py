@@ -1,8 +1,7 @@
-"""Auditable research table cleaning, Python 3.9+."""
+"""Auditable aggregate-table cleaning, Python 3.9+ standard library."""
 import argparse
 import hashlib
 import platform
-from importlib import metadata
 import shutil
 import sys
 import tempfile
@@ -11,12 +10,10 @@ from pathlib import Path
 
 from check_result import load
 from records import collect, compact, read_table, require, resolve, validate
-from report import products, reconcile, save_json, write_products
-from ingest import inspect_file, check_snapshot
+from report import PRODUCTS, reconcile, save_json, write_products
 
-VERSION = "2.0.0"
-CODE = ("pipeline.py", "records.py", "values.py", "report.py", "check_result.py",
-        "ingest.py", "alignment.py", "reconcile.py", "diagnostics.py")
+VERSION = "1.0.0"
+CODE = ("pipeline.py", "records.py", "values.py", "report.py", "check_result.py")
 HERE = Path(__file__).resolve().parent
 
 
@@ -31,33 +28,29 @@ def sha(path):
 def snapshot(plan_path, folder):
     plan_path.stat()
     plan = load(plan_path)
+    validate(plan)
     (folder / "input").mkdir()
     (folder / "scripts").mkdir()
     for name in CODE:
         shutil.copyfile(HERE / name, folder / "scripts" / name)
     files = []
 
-    def copy(name, kind, source=False):
+    def copy(name, kind):
         path = plan_path.parent / name
+        path.stat()
+        require(path.is_file(), f"expected a file: {path}")
         ext = path.suffix.lower()
         rel = f"input/{len(files)+1:03d}{ext}"
-        if source and not path.exists():
-            files.append(dict(role=kind, original=name, snapshot=rel, missing=True))
-            return rel
-        check_snapshot(path)
-        require(path.is_file(), f"expected a file: {path}")
         target = folder / rel
         shutil.copyfile(path, target)
-        check_snapshot(path)
         require(sha(path) == sha(target), f"source changed during copy: {path}")
         files.append(dict(role=kind, original=name, snapshot=rel, sha256=sha(target)))
         return rel
 
     original = copy(plan_path.name, "original_plan")
     require(plan == load(folder / original), "plan changed during read")
-    validate(plan)
     for src in plan["sources"]:
-        src["file"] = copy(src["file"], src["id"], source=True)
+        src["file"] = copy(src["file"], src["id"])
     plan["evidence"] = [copy(path, "evidence") for path in plan.get("evidence", [])]
     save_json(folder / "plan.json", plan)
     return files
@@ -66,26 +59,16 @@ def snapshot(plan_path, folder):
 def generate(bundle, dest):
     plan = load(bundle / "plan.json")
     validate(plan)
-    if dest != bundle:
-        shutil.copyfile(bundle / "plan.json", dest / "plan.json")
     cells, profiles = collect(plan, bundle)
     groups = resolve(plan, cells)
-    write_products(dest, plan, profiles, cells, groups)
-    del cells, groups
-    return reconcile(dest)
+    return write_products(dest, plan, profiles, cells, groups)
 
 
 def run(path, folder):
     files = snapshot(path, folder)
     checks = generate(folder, folder)
-    dependencies = {}
-    for pkg in ("openpyxl", "scipy"):
-        try:
-            dependencies[pkg] = metadata.version(pkg)
-        except metadata.PackageNotFoundError:
-            dependencies[pkg] = None
     manifest = dict(engine=VERSION, case_id=load(folder / "plan.json")["case_id"],
-                    python=platform.python_version(), random_seed=None, available_versions=dependencies,
+                    python=platform.python_version(), random_seed=None, dependencies="stdlib",
                     completed_utc=datetime.now(timezone.utc).isoformat(), inputs=files,
                     checks=checks, check_status="reconciled", replay="python -B scripts/pipeline.py run plan.json NEW_DIR",
                     sha256={p.relative_to(folder).as_posix(): sha(p)
@@ -97,32 +80,23 @@ def run(path, folder):
 def verify(folder, scratch):
     manifest = load(folder / "manifest.json")
     hashes = manifest["sha256"]
-    plan = load(folder / "plan.json")
-    required = {"plan.json", *products(plan), *("scripts/" + name for name in CODE)}
-    missing = set()
-    for item in manifest["inputs"]:
-        rel = item["snapshot"]
-        require(rel.startswith("input/") and folder in (folder / rel).resolve().parents, "invalid snapshot")
-        if item.get("missing"):
-            require(not (folder / rel).exists(), "missing source was replaced, create a fresh run")
-            missing.add(rel)
-        else:
-            required.add(rel)
-            require(hashes.get(rel) == item["sha256"], "snapshot digest mismatch")
+    required = {"plan.json", *PRODUCTS, *("scripts/" + name for name in CODE)}
+    required.update(item["snapshot"] for item in manifest["inputs"])
     require(required == set(hashes), "unexpected/missing manifest entry")
     for rel, digest in hashes.items():
         path = (folder / rel).resolve()
         require(folder in path.parents and sha(path) == digest, f"digest mismatch: {rel}")
     for name in CODE:
         require(sha(HERE / name) == hashes["scripts/" + name], f"version differs: {name}")
+    plan = load(folder / "plan.json")
     require(plan["case_id"] == manifest["case_id"], "case_id mismatch")
     for rel in [s["file"] for s in plan["sources"]] + plan.get("evidence", []):
-        require(rel.startswith("input/") and (rel in hashes or rel in missing), "input outside bundle")
+        require(rel.startswith("input/") and rel in hashes, "input outside bundle")
     checks = reconcile(folder)
     require(checks == manifest["checks"], "summary changed")
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
         generate(folder, Path(tmp))
-        for rel in products(plan):
+        for rel in PRODUCTS:
             require(sha(Path(tmp) / rel) == hashes[rel], f"replay mismatch: {rel}")
     return checks
 
@@ -132,11 +106,6 @@ def scan(args):
     if args.delimiter:
         src["delimiter"] = "\t" if args.delimiter == r"\t" else args.delimiter
     require(args.limit >= 0, "limit must be nonnegative")
-    for option in ("format", "sheet", "table"):
-        if getattr(args, option):
-            src[option] = getattr(args, option)
-    if args.inventory:
-        return inspect_file(args.file, src)
     info, rows = read_table(args.file, src, args.limit or None)
     info["scope"] = "full" if not args.limit else f"first <= {args.limit} rows"
     info["examples"] = [dict(start=a, end=b, raw=r) for a, b, r in rows[:3]]
@@ -144,16 +113,11 @@ def scan(args):
 
 
 def main():
-    import csv
-    csv.field_size_limit(16 * 1024 * 1024)
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
     probe = commands.add_parser("scan", help="inspect raw tokens; omit --limit to count all")
     probe.add_argument("file", type=Path)
-    probe.add_argument("--encoding", default="auto")
-    probe.add_argument("--inventory", action="store_true", help="list worksheets or database schema")
-    for arg in ("format", "sheet", "table"):
-        probe.add_argument("--" + arg)
+    probe.add_argument("--encoding", default="utf-8-sig")
     probe.add_argument("--delimiter")
     probe.add_argument("--limit", type=int, default=0)
     job = commands.add_parser("run", help="write a new evidence directory")
@@ -177,7 +141,7 @@ def main():
         return 0
     except Exception as exc:
         missing = isinstance(exc, FileNotFoundError)
-        msg = dict(operation=args.command, completed=False, status="partial" if created else "failed",
+        msg = dict(operation=args.command, completed=False,
                    category="missing_material" if missing else "execution_error",
                    error=type(exc).__name__, detail=str(exc))
         if created:
