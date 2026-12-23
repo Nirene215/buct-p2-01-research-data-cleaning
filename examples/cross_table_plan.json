@@ -1,0 +1,15 @@
+{
+  "metric": "合成示例 · 同批次同样品的浓度转录值",
+  "evidence": "示例字典第 1 条。三表转录同一测定项目，样品号可统一宽度、空白和大小写并去掉一次 S- 前缀，批次须完全相同。只接受列出的乘数，-999 为表 A 的缺失码。",
+  "target_unit": "mg/L",
+  "factors": {"mg/L": "1", "μg/mL": "1", "g/L": "1000"},
+  "normalize": [
+    {"width": true, "strip": true, "remove_spaces": true, "casefold": true, "prefixes": ["S-"]},
+    {}
+  ],
+  "tables": [
+    {"id": "A", "file": "cross_table_a.csv", "keys": ["样品", "批次"], "value": "浓度", "unit": "单位", "missing": {"value": ["-999"]}},
+    {"id": "B", "file": "cross_table_b.csv", "keys": ["sample", "batch"], "value": "reading", "unit": "unit"},
+    {"id": "C", "file": "cross_table_c.jsonl", "keys": ["code", "lot"], "value": "value", "unit": "u"}
+  ]
+}

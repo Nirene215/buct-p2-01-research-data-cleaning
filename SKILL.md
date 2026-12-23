@@ -22,6 +22,8 @@ description: 按科研工单、数据字典和逐指标单位及质控规则清�
 
 仅当输入为非 CSV 或字典明确要求读取数据库时，按[可选读入说明](references/inputs.md)使用 `scripts/read_any.py` 将选定的表转成工作区中间 CSV，核对源定位和行数后再套用原计划。普通 CSV 直接走下方原流程。预览或失败时不把部分文件当完整输入。
 
+仅当提供多张可比数据表或明确要求核查跨表重复、一致性或主键对齐时，按[跨表审计](references/cross_table.md)用 `scripts/cross_table.py` 独立核查，缺表先说明限制，无法对齐或单位不明记入 `exceptions`，候选关系须复核，不改写清洗表或合同结果。
+
 ```sh
 S=/skills/weekly-skill
 mkdir -p /app/work /app/output
